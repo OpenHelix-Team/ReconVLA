@@ -1,36 +1,28 @@
-source /miniconda3/bin/activate
-export PYTHONPATH=/reconvla/reconvla:$PYTHONPATH
+#!/usr/bin/env bash
+source "$(dirname "$0")/calvin_paths.sh" || exit 1
 set -x
-export CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
 export WANDB_MODE=offline
 export WANDB_DIR=./wandb
 
-#You need to change the following parameters
-# --data_path training data path, it is important, you need to change the data_path if you want to use different target image path or ins+image arrangement
-# --image_folder image path, you need to change the image_folder if you want to use different image path
-# --target_image_folder target image path, you need to change the target_image_folder if you want to use different target image path
-# --output_dir model save path
-# --num_epoch training epoch
-
-torchrun --nproc-per-node=8 --nnodes 1 --node_rank 0 \
+torchrun --nproc-per-node="$workers" --nnodes 1 --node_rank 0 \
     --master_addr="localhost" --master_port="20223" \
     \
     train_vla.py \
-    --per_device_train_batch_size 8 \
-    --gradient_accumulation_steps 8 \
+    --per_device_train_batch_size "$batch" \
+    --gradient_accumulation_steps "$GRAD_ACCUM" \
     --learning_rate 2e-5 \
     --warmup_ratio 0.03 \
     \
     --deepspeed ./scripts/zero3.json \
-    --model_name_or_path /reconvla/reconvla/checkpoints/pretrain-checkpoint \
-    --output_dir ./checkpoints/checkpoint \
-    --vision_tower ./siglip-so400m-patch14-384 \
+    --model_name_or_path "$stage_root/pretrain" \
+    --output_dir "$stage_root/finetune" \
+    --vision_tower "${VISION_TOWER:-./siglip-so400m-patch14-384}" \
     --version qwen_2 \
-    --mm_pixel_decoder ./pretrained_vae \
+    --mm_pixel_decoder "${VAE_PATH:-./pretrained_vae}" \
     --reconstruct_image_num 1 \
-    --data_path /dataset/task_ABC_D/training_r5.json \
-    --image_folder /dataset/task_ABC_D/vla_processed_r5 \
-    --target_image_folder /dataset/task_ABC_D/vla_processed_r5 \
+    --data_path "$calvin_dir/training_r5.json" \
+    --image_folder "$calvin_dir/vla_processed_r5" \
+    --target_image_folder "$calvin_dir/vla_processed_r5" \
     --action_stat ./statistics.yaml \
     \
     --mm_projector_type mlp2x_gelu \
@@ -55,4 +47,4 @@ torchrun --nproc-per-node=8 --nnodes 1 --node_rank 0 \
     --gradient_checkpointing True \
     --dataloader_num_workers 8 \
     --reconstruct_image False \
-    --lazy_preprocess True 
+    --lazy_preprocess True

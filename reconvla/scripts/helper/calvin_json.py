@@ -3,17 +3,17 @@ import json
 import argparse
 from pathlib import Path
 import numpy as np
-import multiprocessing
 from tqdm import tqdm
 from PIL import Image
-from functools import partial
 import shortuuid
 import random
 import yaml
 import shutil
 from datetime import datetime
 
-TARGET_IMG_SIZE = 334
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from recon.calvin_views import compose_views
 
 def get_llm_data(
     instruction: str,
@@ -76,7 +76,8 @@ def process_episide(episode: tuple, all_data_path: Path, task_data_path: Path, p
             future_data = all_data_path / split / future_data
             if future_step <= index_range[1]:
                 assert future_data.exists(), "Invalid data path"
-                actions = np.load(future_data)["rel_actions"]
+                with np.load(future_data) as record:
+                    actions = record["rel_actions"]
             else:
                 break
             next_actions.append(actions)
@@ -87,48 +88,16 @@ def process_episide(episode: tuple, all_data_path: Path, task_data_path: Path, p
             next_actions.extend([pad_action] * pad_num)
         assert len(next_actions) == future_k, "Invalid future actions"
 
-        total_data = np.load(step_data)
-        rgb_static = total_data["rgb_static"]
-        rgb_gripper = total_data["rgb_gripper"]
-        robot_obs = total_data["robot_obs"]
+        with np.load(step_data) as total_data:
+            rgb_static = total_data["rgb_static"]
+            rgb_gripper = total_data["rgb_gripper"]
+            robot_obs = total_data["robot_obs"]
 
 
-        h_static = TARGET_IMG_SIZE * 14 // 27
-        h_gripper = TARGET_IMG_SIZE - h_static
-
-        img_static = Image.fromarray(rgb_static)
-        img_static_name = "episode_static_" + str(step).zfill(7) + ".jpg"
-        os.makedirs(
-            processed_dir / split / "static" ,
-            exist_ok=True,
-        )
-        # img_static.save(
-        #     processed_dir / split / "static" / img_static_name
-        # )
-        img_static = img_static.resize((TARGET_IMG_SIZE, h_static), Image.LANCZOS)      
-        
         img_gripper = Image.fromarray(rgb_gripper)
-        img_gripper_name = "episode_gripper_" + str(step).zfill(7) + ".jpg"
-        os.makedirs(
-            processed_dir / split / "gripper",
-            exist_ok=True,
-        )
-        # img_gripper.save(
-        #     processed_dir / split / "gripper" / img_gripper_name
-        # )
-        img_gripper = img_gripper.resize((TARGET_IMG_SIZE, h_gripper), Image.LANCZOS)
-
-        img_crop = Image.open(step_crop)
-        img_crop = img_crop.resize((TARGET_IMG_SIZE, h_static), Image.LANCZOS)
-
-
-        img_concat = Image.new("RGB", (TARGET_IMG_SIZE, TARGET_IMG_SIZE))
-        img_concat.paste(img_static, (0, 0))
-        img_concat.paste(img_gripper, (0, h_static))
-
-        img_target = Image.new("RGB", (TARGET_IMG_SIZE, TARGET_IMG_SIZE))
-        img_target.paste(img_crop, (0,0))
-        img_target.paste(img_gripper, (0, h_static))
+        img_concat = compose_views(Image.fromarray(rgb_static), img_gripper)
+        with Image.open(step_crop) as img_crop:
+            img_target = compose_views(img_crop, img_gripper)
 
         uuid = shortuuid.ShortUUID().random(length=7)
         sample_img_contact = uuid + "_" + str(step).zfill(7) + ".jpg"
@@ -175,49 +144,41 @@ def process_episide(episode: tuple, all_data_path: Path, task_data_path: Path, p
 
 def build_json_lang(origin_data_path, crop_data_path, processed_dir, processed_json_path, future_k, debug):
     crop_data_path = Path(crop_data_path)
-    data_path = Path(origin_data_path)
+    if future_k < 1:
+        raise ValueError("future_k must be positive")
     processed_json_path = Path(processed_json_path)
     for split in ["training", "validation"]:
         subtasks = sorted((crop_data_path / split).glob("*"))
         subtasks = [st for st in subtasks if st.is_dir()]
 
+        if not subtasks:
+            if split == "training":
+                raise ValueError(f"No training tasks under {crop_data_path / split}")
+            continue
         llm_data_list = []
 
-        for i, task_dir in enumerate(tqdm(subtasks, desc="Task", position=0)):
-            task_data_path = crop_data_path / task_dir
+        for task_dir in tqdm(subtasks, desc="Task", position=0):
+            task_data_path = task_dir
             lang_info = task_dir / "lang_ann" / "lang_ann.yaml"
             assert lang_info.exists(), "Valid Lang_info Path"
 
             with open(lang_info, 'r') as file:
                 data = yaml.safe_load(file)
                 lang_ann = data['ann']          
-                #lang_emb = data['emb']          
                 lang_index = data['indx']  
                 lang_task = data['task']       
 
 
-            partial_episode_process = partial(
-                process_episide, 
-                all_data_path=origin_data_path,
-                task_data_path=task_data_path, 
-                processed_dir=processed_dir, 
-                split=split,
-                future_k=future_k
-            )
+            if debug:
+                lang_index = [lang_index[0], min(lang_index[0]+1, lang_index[1])]
+            llm_data_list.extend(process_episide(
+                (lang_ann, lang_task, lang_index), origin_data_path, task_data_path,
+                processed_dir, split, future_k
+            ))
 
-            if not debug:
-                with multiprocessing.Pool(processes=os.cpu_count() - 2) as pool:
-                    zipped_items = [(lang_ann, lang_task, lang_index)]
-                    results = pool.map(partial_episode_process, zipped_items)
-                llm_data_list.extend([item for sub_results in results for item in sub_results])
-            else:
-                debug_index = lang_index[0]
-                debug_range = [debug_index, debug_index + 1]
-                debug_zip_item = (lang_ann[0], lang_task, debug_range)
-                results = partial_episode_process(debug_zip_item)
-                llm_data_list = results
-            
-        target_file = processed_json_path / f"{split}_r5.json"
+        if not llm_data_list:
+            raise ValueError(f"No usable {split} samples. Check crop and episode paths.")
+        target_file = processed_json_path / f"{split}_r{future_k}.json"
         target_file.parent.mkdir(parents=True, exist_ok=True)
         print("--------------------writing json-------------------")
         with open(target_file, "w") as json_file:
@@ -264,8 +225,8 @@ if __name__ == "__main__":
     )
     parser.add_argument(
         "--debug",
-        type=bool,
-        help="Debug mode.",
+        action="store_true",
+        help="Process at most two frames per task.",
         default=False,
     )
 

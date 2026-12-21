@@ -27,7 +27,7 @@ Our model consists of a reconstructive part and an action part. The input includ
 
 ### Clone the Repository
 ```bash
-git clone https://github.com/Chowzy069/Reconvla.git
+git clone https://github.com/OpenHelix-Team/ReconVLA.git
 cd ReconVLA
 ```
 
@@ -46,7 +46,7 @@ cd reconvla
 ## Data Preparation
 This project ships with no raw data.
 Please download the three public datasets—[BridgeData V2](https://rail.eecs.berkeley.edu/datasets/bridge_release/data/), [LIBERO](https://libero-project.github.io/datasets), and [CALVIN](https://github.com/mees/calvin)—and preprocess them into the format described in the paper before running any training or evaluation scripts.
-Please replace the folder `calvin_models/calvin_agent/evaluation` with `reconvla/evaluation`.
+Run the evaluator from this checkout. Keep the original CALVIN evaluation package in place.
 
 ### CALVIN
 #### Clone and install CALVIN
@@ -72,11 +72,11 @@ You must have the preprocessed `target_image` ready in advance.
 
 **Step 1: Extract tasks from CALVIN dataset**
 ```bash
-cd reconvla/reconvla
+cd reconvla
 python ./scripts/helper/calvin_extract_task.py \
     --ann_path /path/to/auto_lang_ann.npy \
     --npz_src_dir /path/to/training/ \
-    --root_folder /output/path/
+    --root_folder /path/to/extracted/tasks/training/
 ```
 Below is an explanation of the parameters：
 - `ann_path`: Path to auto_lang_ann.npy file.
@@ -122,32 +122,36 @@ python ./scripts/helper/calvin_json.py \
     --calvin_original_data_path /path/to/original/calvin/ \
     --calvin_crop_data_path /path/to/extracted/tasks/ \
     --calvin_processed_directory /path/to/processed/images/ \
-    --calvin_processed_json_path /path/to/output.json
+    --calvin_processed_json_path /path/to/output_directory
 ```
 Below is an explanation of the parameters：
 - `calvin_original_data_path`: Path to the original calvin dataset directory.
 - `calvin_crop_data_path`: Path to the crop dataset directory.
 - `calvin_processed_directory`: Path to the calvin processed directory.
-- `calvin_processed_json_path`: Path to the calvin processed json file.
+- `calvin_processed_json_path`: Directory for the generated training and validation JSON files.
 
 
 ## 📈 Training
-Reconvla is trained on 8 A100 GPUs with 80GB memory. To train on fewer GPUs, you can reduce the per_device_train_batch_size and increase the gradient_accumulation_steps accordingly. If you want to train from the checkpoint, always keep the global batch size the same: per_device_train_batch_size x gradient_accumulation_steps x num_gpus.
-If you have multiple GPUs and wish to use PyTorch's Distributed Data Parallel, simply set the number in the command below to match the number of available GPUs (CUDA_VISIBLE_DEVICES and localhost).
+
+Run the training scripts from the repository root. Set `INITIAL_MODEL`, `VISION_TOWER` and `VAE_PATH` to the model directories. For multimodal initialization, use a checkpoint with a compatible SigLIP encoder and projector.
+
+The default split is `ABC_D`. Set `CALVIN_SPLIT=ABCD_D` for in-domain training. Store five-action CALVIN samples under `$DATA_ROOT/task_$CALVIN_SPLIT` and the Bridge and LIBERO JSON files under `$DATA_ROOT/pretrain`. The default data root is `/dataset`.
+
+Both stages resume from their own directories under `$CHECKPOINT_ROOT/$CALVIN_SPLIT`. Use a new root for a fresh run. The default is `reconvla/checkpoints`.
+
+The default global batch size is 512 across eight GPUs. Set `CUDA_VISIBLE_DEVICES`, `BATCH_PER_GPU` and optionally `GRAD_ACCUM` to adjust it.
 
 ### Pretraining of Generalist Policy
 
 ```bash
 conda activate reconvla
-cd reconvla/reconvla
-bash scripts/train_vla/pretrain.sh
+bash reconvla/scripts/train_vla/pretrain.sh
 ```
 ### Fine-tune
 
 ```bash
 conda activate reconvla
-cd reconvla/reconvla
-bash scripts/train_vla/finetune.sh
+bash reconvla/scripts/train_vla/finetune.sh
 ```
 
 Below is an explanation of the most commonly adjusted training parameters：
@@ -155,41 +159,31 @@ Below is an explanation of the most commonly adjusted training parameters：
 - `data_path`: Path to the JSON file containing training data.
 - `mm_pixel_decoder`: The pretrained VAE used is [https://huggingface.co/John6666/flux1-dev-fp8-flux/tree/main/vae]
 - `action_stat`: Path to action normalization statistics.
-- `num_train_epochs`: Size of action discretization bins.
 - `per_device_train_batch_size`: Training batch size per GPU.
 - `image_aspect_ratio`: Image processing method.
 - `num_train_epochs`: total number of training rounds.
-- `use_diffusion_head`:use difussion head for decode
 
 ## 🔬 Evaluation
-First, run the Reconvla policy evaluation script:
+Run each command block from the repository root. Use the same space-separated `RECON_PORTS` in both terminals. The default uses one server on port 9097.
+
 ```bash
 conda activate reconvla
-cd reconvla/reconvla
-bash scripts/test_vla/start_multi_server.sh
+export RECON_PORTS="9097 9098"
+export MODEL_PATH=/absolute/path/to/finetuned_checkpoint
+CUDA_VISIBLE_DEVICES=0,1 bash reconvla/scripts/test_vla/start_multi_server.sh
 ```
-Below is an explanation of the most commonly adjusted parameters:
-- `dataset_path`: Path to the root directory of the dataset.
-- `question_file`: Path to JSON file containing task descriptions or questions.
-- `num_chunks`: Number of chunks to split tasks into for parallel processing.
-- `chunk_idx`: Index of current chunk.
-- `save_dir`: Directory to save inference results.
-- `num_chunk`: Length of the action sequence generated per chunk.
-- `conf_dir`: Directory containing configuration files.
 
+After both servers start, run the simulation in the CALVIN environment.
 
-In the second Terminal window,  run the robot server:
+```bash
+conda activate calvin_venv
+export CALVIN_ROOT=/absolute/path/to/calvin
+export DATASET_PATH=/absolute/path/to/task_ABC_D
+export RECON_PORTS="9097 9098"
+bash evaluation/evaluate_policy_multiserver.sh
 ```
-conda activate caivin_venv
-cd reconvla/calvin/calvin_agent/evaluation
-bash evaluate_policy_multiserver.sh
-```
-Start model server on your own port (here is 9097)，
-CUDA_VISIBLE_DEVICES specifies the number of GPUs (e.g., if you have two GPUs, it would be 0,1).
 
-Below is an explanation of the most commonly adjusted parameters:
-- `model_path`: Path to the model checkpoint.
-- `action_stat`: Action normalization stats.
+Read `summary.json` in the printed run directory. The default selects the first 500 sequences with up to 360 environment steps per subtask. Set `SEQUENCE_START`, `NUM_SEQUENCES` and `MAX_ENV_STEPS` to change the protocol.
 
 ## Contact
 

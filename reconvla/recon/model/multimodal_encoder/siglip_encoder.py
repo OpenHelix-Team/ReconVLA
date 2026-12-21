@@ -11,13 +11,19 @@ class SiglipVisionTower(nn.Module):
         self.is_loaded = False
 
         self.vision_tower_name = vision_tower
-        self.select_layer = -2
+        self.select_layer = getattr(args, "mm_vision_select_layer", -2)
         self.unfreeze = getattr(args, 'unfreeze_mm_vision_tower', False)
 
         if not delay_load:
             self.load_model()
         else:
             self.cfg_only = SiglipVisionConfig.from_pretrained(self.vision_tower_name)
+            if self.unfreeze or getattr(args, "restore_vision_tower", False):
+                self.vision_tower = SiglipVisionModel(self.cfg_only)
+                self.vision_tower.requires_grad_(self.unfreeze)
+                self.image_processor = SiglipImageProcessor.from_pretrained(self.vision_tower_name)
+                self.image_processor.crop_size = self.image_processor.size
+                self.is_loaded = True
 
     def load_model(self, device_map=None):
         if self.is_loaded:

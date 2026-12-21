@@ -14,6 +14,7 @@ from transformers import AutoConfig, AutoModelForCausalLM, \
 from transformers.modeling_outputs import CausalLMOutputWithPast
 from transformers.generation.utils import GenerateOutput
 
+from ..multimodal_projector.builder import build_inv_projector
 from ..recon_arch import ReconMetaModel, ReconMetaForCausalLM, CausalLMOutputWithPastWithVM
 
 
@@ -31,10 +32,11 @@ class ReconQwen2Model(ReconMetaModel, Qwen2Model):
 class ReconQwen2ForCausalLM(Qwen2ForCausalLM, ReconMetaForCausalLM):
     config_class = ReconConfig
 
-    def __init__(self, config):
+    def __init__(self, config, restore_reconstruction_head=False):
         super(Qwen2ForCausalLM, self).__init__(config)
         self.model = ReconQwen2Model(config)
-        # self.pretraining_tp = config.pretraining_tp
+        if restore_reconstruction_head and getattr(config, "use_mm_inv_proj", False):
+            self.model.mm_inv_projector = build_inv_projector(config)
         self.vocab_size = config.vocab_size
         self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
 
@@ -196,14 +198,13 @@ class ReconQwen2ForCausalLM(Qwen2ForCausalLM, ReconMetaForCausalLM):
         vm_loss = None
         if self.training and getattr(self.config, 'recon_enable', False):
             if self.config.reconstruct_image_num == 2:
-                vm_loss = self.compute_double_vm_loss(images, images, hidden_states, boi_ids, eoi_ids)
+                vm_loss, _, _ = self.compute_double_vm_loss(images, images, hidden_states, boi_ids, eoi_ids)
             elif self.config.reconstruct_image_num == 1:
                 eps=1e-6
                 vm_loss = self.compute_vm_loss(target_images, hidden_states, boi_ids, eoi_ids, eps, origin_text)
-            loss = loss + vm_loss
-
-            if self.config.reconstruct_image == True:
-                loss = torch.tensor(0.0, device=loss.device, requires_grad=True)
+            else:
+                raise ValueError("Expected reconstruct_image_num of 1 or 2")
+            loss = vm_loss if loss is None else loss + vm_loss
 
         if not return_dict:
             output = (logits,) + outputs[1:]

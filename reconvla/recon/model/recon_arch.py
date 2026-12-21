@@ -24,12 +24,16 @@ from recon.constants import (
 from safetensors.torch import load_file
 import torch
 import json
-import deepspeed
 from recon.mm_utils import get_anyres_image_grid_shape
 
 import os
 from torchvision.utils import save_image
 from torch.distributed import get_rank
+
+
+def masked_vm_loss(losses, valid):
+    per_example = losses.float().reshape(-1, valid.numel()).mean(dim=0)
+    return per_example.masked_fill(~valid, 0).sum() / valid.sum().clamp_min(1)
 
 
 def load_state_dict_into_model(model_to_load=None,
@@ -67,6 +71,7 @@ def load_state_dict_into_model(model_to_load=None,
                     # because zero3 puts placeholders in model params, this context
                     # manager gathers (unpartitions) the params of the current layer, then loads from
                     # the state dict and then re-partitions them again
+                    import deepspeed
                     with deepspeed.zero.GatheredParameters(params_to_gather,
                                                            modifier_rank=0):
                         if torch.distributed.get_rank() == 0:
@@ -155,6 +160,8 @@ class ReconMetaModel:
         mm_pixel_decoder = model_args.mm_pixel_decoder
         pretrain_mm_inv_mlp_adapter = model_args.pretrain_mm_inv_mlp_adapter
 
+        if self.get_vision_tower() is not None and self.config.mm_projector_type != model_args.mm_projector_type:
+            raise ValueError("Checkpoint and requested image projector types differ")
         self.config.mm_vision_tower = vision_tower
         self.config.mm_pixel_decoder = mm_pixel_decoder
 
@@ -171,11 +178,19 @@ class ReconMetaModel:
             else:
                 vision_tower = self.vision_tower
             vision_tower.load_model()
-        self.image_embed_len = (self.vision_tower.config.image_size // self.vision_tower.config.patch_size) ** 2
+        self.config.restore_vision_tower = bool(
+            getattr(self.config, "restore_vision_tower", False)
+            or getattr(self.config, "unfreeze_mm_vision_tower", False)
+            or model_args.unfreeze_mm_vision_tower
+        )
+        vision_tower.unfreeze = model_args.unfreeze_mm_vision_tower
+        vision_tower.requires_grad_(vision_tower.unfreeze)
+        vision_tower.select_layer = mm_vision_select_layer
+        self.image_embed_len = (vision_tower.config.image_size // vision_tower.config.patch_size) ** 2
         self.config.image_embed_len = self.image_embed_len
-        self.config.image_mean = self.vision_tower.image_processor.image_mean
-        self.config.image_std = self.vision_tower.image_processor.image_std
-        self.config.decode_image_size = self.vision_tower.config.image_size // self.vision_tower.config.patch_size * 16  # 336 -> 384; 384 -> 432
+        self.config.image_mean = vision_tower.image_processor.image_mean
+        self.config.image_std = vision_tower.image_processor.image_std
+        self.config.decode_image_size = vision_tower.config.image_size // vision_tower.config.patch_size * 16
 
         ### build CLIP-LLM projector
         self.config.use_mm_proj = True
@@ -223,7 +238,11 @@ class ReconMetaModel:
 
             ### build LLM-CLIP projector
             self.config.use_mm_inv_proj = True
-            self.config.mm_inv_projector_type = getattr(model_args, 'mm_inv_projector_type', 'linear')
+            head_type = getattr(model_args, "mm_inv_projector_type", "linear")
+            if getattr(self, "mm_inv_projector", None) is not None:
+                if self.config.mm_inv_projector_type != head_type:
+                    raise ValueError("Checkpoint and requested reconstruction head types differ")
+            self.config.mm_inv_projector_type = head_type
 
             if getattr(self, 'mm_inv_projector', None) is None:
                 self.mm_inv_projector = build_inv_projector(self.config)
@@ -315,10 +334,7 @@ class ReconMetaForCausalLM(ABC):
         self, input_ids, position_ids, attention_mask, past_key_values, labels,
         images, image_sizes=None, cache_position=None, recon_return_flag=None,
     ):
-        if torch.is_tensor(input_ids):
-            original_input_ids = [ids.detach().cpu() for ids in input_ids]
-        else:
-            original_input_ids = input_ids
+        original_input_ids = input_ids
 
         vision_tower = self.get_vision_tower()
         if vision_tower is None or images is None:
@@ -420,13 +436,8 @@ class ReconMetaForCausalLM(ABC):
                 continue
 
             image_position = torch.where(cur_input_ids == IMAGE_TOKEN_INDEX)[0].tolist()
-            # assert len(image_position) == 1
-
-            # if count_consecutive_blocks(labels[batch_idx].cpu().numpy(), -100) == 2:
-            #     boi_ids[batch_idx] = image_position[0]
-            #     eoi_ids[batch_idx] = image_position[0] + image_features.shape[1] - 1
             boi_ids[batch_idx] = image_position[0]
-            eoi_ids[batch_idx] = image_position[0] + image_features.shape[1] - 1
+            eoi_ids[batch_idx] = image_position[0] + image_features[cur_image_idx].shape[0] - 1
             image_token_indices = [-1] + image_position + [cur_input_ids.shape[0]]
 
             cur_input_ids_noim = []
@@ -463,6 +474,8 @@ class ReconMetaForCausalLM(ABC):
         # Truncate sequences to max length as image embeddings can make the sequence longer
         tokenizer_model_max_length = getattr(self.config, 'tokenizer_model_max_length', None)
         if tokenizer_model_max_length is not None:
+            if _labels is not None and any(x.size(0) > tokenizer_model_max_length for x in new_input_embeds):
+                raise ValueError("Image expansion exceeds context length and would truncate action labels")
             new_input_embeds = [x[:tokenizer_model_max_length] for x in new_input_embeds]
             new_labels = [x[:tokenizer_model_max_length] for x in new_labels]
 
@@ -479,6 +492,9 @@ class ReconMetaForCausalLM(ABC):
         for i, (cur_new_embed, cur_new_labels) in enumerate(zip(new_input_embeds, new_labels)):
             cur_len = cur_new_embed.shape[0]
             if getattr(self.config, 'tokenizer_padding_side', 'right') == "left":
+                if boi_ids[i] is not None:
+                    boi_ids[i] += max_len - cur_len
+                    eoi_ids[i] += max_len - cur_len
                 new_input_embeds_padded.append(torch.cat((
                     torch.zeros((max_len - cur_len, cur_new_embed.shape[1]), dtype=cur_new_embed.dtype,
                                 device=cur_new_embed.device),
@@ -605,7 +621,7 @@ class ReconMetaForCausalLM(ABC):
             z_q = rearrange(z_q, 'b c h w p1 p2 -> b (c p1 p2) h w').contiguous()
 
 
-        with torch.amp.autocast('cuda', dtype=torch.float32):
+        with torch.amp.autocast('cuda', enabled=False):
             image_hidden_states = self.model.mm_inv_projector.ln_pre(image_hidden_states)
             h = w = int(image_hidden_states.shape[1] ** 0.5)
             image_hidden_states = rearrange(image_hidden_states, 'b (h w) c -> b c h w', h=h, w=w).contiguous()
@@ -658,10 +674,7 @@ class ReconMetaForCausalLM(ABC):
                     print(f"[VM Loss] Reconstructed image saved to {save_path}")
                     print(f"Original image saved to {original_save_path}")
 
-        vm_loss = vm_loss.float()
-        vm_loss_mask = vm_loss_mask.repeat(4)
-        vm_loss = (vm_loss.view(batch_size, -1).mean() * vm_loss_mask).sum() / (vm_loss_mask.sum() + eps)
-        return vm_loss
+        return masked_vm_loss(vm_loss, vm_loss_mask)
     
     def compute_double_vm_loss(
         self,
@@ -709,7 +722,7 @@ class ReconMetaForCausalLM(ABC):
             z_q_gripper = z_q_gripper.unfold(2, 2, 2).unfold(3, 2, 2)
             z_q_gripper = rearrange(z_q_gripper, 'b c h w p1 p2 -> b (c p1 p2) h w').contiguous()
 
-        with torch.amp.autocast('cuda', dtype=torch.float32):
+        with torch.amp.autocast('cuda', enabled=False):
             image_goal_hidden_states = self.model.mm_inv_projector.ln_pre(image_hidden_states[:, :378, :])
             image_gripper_hidden_states = self.model.mm_inv_projector.ln_pre(image_hidden_states[:, 378:, :])
             h = w = int(image_hidden_states.shape[1] ** 0.5)
@@ -736,7 +749,7 @@ class ReconMetaForCausalLM(ABC):
                     reconstructed_image = self.model.pixel_decoder.decode(sampled).sample
                     print("reconstructed_image max and min are",reconstructed_image.max(),reconstructed_image.min())
                     reconstructed_image = (reconstructed_image / 2 + 0.5).clamp(0, 1)
-                    images = (images / 2 + 0.5).clamp(0, 1)
+                    images = (image_goal / 2 + 0.5).clamp(0, 1)
 
                     save_dir = "./reconstructed_images/"
                     os.makedirs(save_dir, exist_ok=True)
@@ -755,10 +768,7 @@ class ReconMetaForCausalLM(ABC):
                     print(f"[VM Loss] Reconstructed image saved to {save_path}")
                     print(f"Original image saved to {original_save_path}")
 
-        vm_loss = vm_loss.float()
-        vm_loss_mask = vm_loss_mask.repeat(4)
-        vm_loss = (vm_loss.view(batch_size, -1).mean() * vm_loss_mask).sum() / (vm_loss_mask.sum() + eps)
-        return vm_loss, vm_loss_goal, vm_loss_gripper
+        return masked_vm_loss(vm_loss, vm_loss_mask), vm_loss_goal, vm_loss_gripper
 
 
 @dataclass

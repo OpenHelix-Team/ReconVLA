@@ -34,7 +34,8 @@ from recon import conversation as conversation_lib
 from recon.model import *
 from recon.mm_utils import tokenizer_image_token
 
-from action_tokenizer import ActionTokenizer, encode_actions, encode_robot_obs
+from recon.action_tokenizer import ActionTokenizer
+from recon.vla_tokens import training_tokens
 from functools import partial
 from PIL import Image
 from PIL import ImageFile
@@ -42,7 +43,7 @@ ImageFile.LOAD_TRUNCATED_IMAGES = True
 
 import binascii
 
-def robust_b64decode(b64_string: str | bytes) -> bytes:
+def robust_b64decode(b64_string) -> bytes:
     if isinstance(b64_string, bytes):
         b64_string = b64_string.decode("utf-8", errors="ignore")
     if "," in b64_string and b64_string.lstrip().startswith("data"):
@@ -121,6 +122,7 @@ class DataArguments:
         default_factory=list,
         metadata={"help": "Path to the training data file(s). Can be multiple files."}
     )
+    sample_seed: int = 42
     data_proportions: Optional[List[float]] = field(default=None,
                            metadata={"help": "A list of proportions to sample from each data file, e.g., [0.8, 0.2]. If not provided, all data will be used."})
     
@@ -170,7 +172,7 @@ class TrainingArguments(transformers.TrainingArguments):
     mm_vision_tower_lr: Optional[float] = None
     group_by_modality_length: bool = field(default=False)
     save_steps: int = 5000
-    save_total_limit: int = 1,
+    save_total_limit: int = 1
 
 
 def maybe_zero_3(param, ignore_status=False, name=None):
@@ -353,7 +355,6 @@ def _tokenize_fn(strings: Sequence[str],
 
 
 def _mask_targets(target, tokenized_lens, speakers):
-    # cur_idx = 0
     cur_idx = tokenized_lens[0]
     tokenized_lens = tokenized_lens[1:]
     target[:cur_idx] = IGNORE_INDEX
@@ -781,62 +782,6 @@ def preprocess_plain(
 
     return dict(input_ids=input_ids, labels=targets)
 
-def format_source_data(sources, conv, has_embody, action_tokenizer):
-    """Convert the source QA data into the format expected.
-
-    Args:
-        sources (List[Dict]): One element list for current dialogue.
-        conv (_type_): Target conversation template.
-        has_embody (bool): Whether the item is a robotic data.
-
-    Returns:
-        conversations (List[Str]): One element list for formatted dialogue.
-    """
-    roles = {"human": conv.roles[0], "gpt": conv.roles[1]}
-    conversations = []
-    for i, source in enumerate(sources):
-        if roles[source[0]["from"]] != conv.roles[0]:
-            source = source[1:]
-        conv.messages = []
-        if has_embody:
-            conv.system = "A chat between a curious human and an artificial intelligence robot. The robot provides actions to follow out the user's instructions."
-        for j, sentence in enumerate(source):
-            role = roles[sentence["from"]]
-            assert role == conv.roles[j % 2], f"{i}"
-            if sentence["from"] == "gpt":
-                if has_embody:
-                    real_action_token, sent_value = action_to_lang(sentence["value"], action_tokenizer)
-                else:
-                    sent_value = sentence["value"]
-            else:
-                if has_embody:
-                    sent_value = sentence["value"]
-                    if sum(ch.isdigit() for ch in sent_value) >= 50:
-                        sent_value_parts = sent_value.split("\n")
-                        real_obs_token, robot_obs = robot_obs_lang(sent_value_parts[-1], action_tokenizer)
-                        sent_value_parts[-1] = robot_obs
-                        sent_value = "\n".join(sent_value_parts)
-                    else:
-                        real_obs_token = []
-                else:
-                    sent_value = sentence["value"]
-            conv.append_message(role, sent_value)
-        conversations.append(conv.get_prompt())
-    return conversations, real_action_token, real_obs_token
-
-def mask_qwen_labels(input_ids):
-
-    labels = torch.full_like(input_ids, IGNORE_INDEX)  
-    index_25 = (input_ids == 25).nonzero(as_tuple=True)[1]
-    if len(index_25) > 0:
-        last_25_index = index_25[-1].item()  
-    else:
-        last_25_index = None  
-    labels[0][last_25_index + 1:] = input_ids[0][last_25_index + 1:]
-    
-    return labels
-
-
 def preprocess_qwen_2(
     sources,
     tokenizer: transformers.PreTrainedTokenizer,
@@ -937,61 +882,6 @@ def preprocess_qwen_2(
         labels=targets,
     )
 
-def preprocess_qwen_2_vla(
-    sources,
-    tokenizer: transformers.PreTrainedTokenizer,
-    action_tokenizer: ActionTokenizer,
-    has_image: bool = False,
-    has_embody: bool = False
-) -> Dict:
-    conv = conversation_lib.default_conversation.copy()
-    has_embody = True
-    # Format conversations
-    #conversations, real_action_token, real_obs_token = format_source_data(sources, conv, has_embody, action_tokenizer)
-    conversations, real_action_token, real_obs_token = format_source_data(sources, conv, has_embody, action_tokenizer)
-
-    roles = {"human": conv.roles[0], "gpt": conv.roles[1]}
-
-    if has_image:
-        input_ids = torch.stack([tokenizer_image_token(prompt, tokenizer, return_tensors='pt') for prompt in conversations], dim=0)
-    else:
-        input_ids = tokenizer(
-            conversations,
-            return_tensors="pt",
-            padding="longest",
-            max_length=tokenizer.model_max_length,
-            truncation=True,
-        ).input_ids
-
-    index_35560 = (input_ids == 35560).nonzero(as_tuple=True)[1]
-    index_25 = (input_ids == 25).nonzero(as_tuple=True)[1]
-
-    last_index = input_ids.shape[1] - 1
-
-    if len(index_35560) > 0:
-        start_obs = max(index_35560[0] - 15, 0)  
-        input_ids = torch.cat((input_ids[:, :start_obs], torch.tensor(real_obs_token).unsqueeze(0), input_ids[:, index_35560[0]:]), dim=1)
-
-    if len(index_25) > 0:
-        last_25 = index_25[-1]  
-        if last_25 + 1 < last_index:  
-            input_ids = torch.cat((input_ids[:, :last_25 + 1], torch.tensor(real_action_token).unsqueeze(0), input_ids[:, last_index:]), dim=1)
-
-    input_id_copy = input_ids.clone()
-
-    assert conv.sep_style == conversation_lib.SeparatorStyle.TWO
-
-    # Mask targets
-    input_ids = input_ids.long()
-
-    targets = mask_qwen_labels(input_id_copy.long()).long()
-
-    return dict(
-        input_ids=input_ids,
-        labels=targets,
-    )
-
-
 def preprocess(
     sources: Sequence[str],
     tokenizer: transformers.PreTrainedTokenizer,
@@ -1049,6 +939,7 @@ def preprocess_action(
     action_tokenizer: ActionTokenizer,
     has_image: bool = False,
     has_embody: bool = False,
+    statistics=None,
 ) -> Dict:
     """
     Given a list of sources, each is a conversation list. This transform:
@@ -1066,7 +957,7 @@ def preprocess_action(
     if conversation_lib.default_conversation.version == "mpt":
         return preprocess_mpt(sources, tokenizer, has_image=has_image)
     if conversation_lib.default_conversation.version.startswith("qwen_2"):
-        return preprocess_qwen_2_vla(sources, tokenizer, action_tokenizer, has_image=has_image, has_embody=has_embody)
+        return training_tokens(sources, tokenizer, action_tokenizer, has_image, has_embody, statistics)
     if conversation_lib.default_conversation.version.startswith("llama3"):
         return preprocess_llama3(sources, tokenizer, has_image=has_image)
     # add end signal and concatenate together
@@ -1107,45 +998,30 @@ class LazySupervisedDataset(Dataset):
         super(LazySupervisedDataset, self).__init__()
         
         
+        proportions = data_args.data_proportions
+        if proportions is None:
+            proportions = [1.] * len(data_path)
+        if len(proportions) != len(data_path):
+            raise ValueError("One sampling fraction required per data source")
+        rng = random.Random(data_args.sample_seed)
         list_data_dict = []
-        if data_args.data_proportions is not None:
-            rank0_print(f"Loading data by specified proportions: {data_args.data_proportions}")
-            if len(data_args.data_proportions) != len(data_path):
-                raise ValueError("The number of data_proportions must match the number of data_path")
-            
-            for path, proportion in zip(data_path, data_args.data_proportions):
-                if not (0.0 <= proportion <= 1.0):
-                    raise ValueError("All data_proportions must be between 0 and 1")
-
-                rank0_print(f"Loading data from {path}...")
-                with megfile.smart_open(path, "r", encoding="utf-8") as file:
-                    source_data = json.load(file)
-                
-                if isinstance(source_data, dict):
-                    source_data = [source_data]
-
-                num_available = len(source_data)
-                count_to_sample = int(math.ceil(num_available * proportion))
-                rank0_print(f"  Available samples: {num_available}. Sampling {count_to_sample} ({proportion:.0%}).")
-
-                if count_to_sample > 0:
-                    rank0_print(f"  Sampling {count_to_sample} examples from {path}")
-                    list_data_dict.extend(source_data[:count_to_sample])
-                else:
-                    rank0_print(f"  No examples to sample from {path}")
-
-        else:
-            rank0_print("Loading data by default (all data_path)")
-            for path in data_path:
-                rank0_print(f"Loading data from {path}...")
-                with megfile.smart_open(path, "r", encoding="utf-8") as file:
-                    data = json.load(file)
-                    list_data_dict.extend(data)
-                    if isinstance(data, dict):
-                        data = [data]
-                    list_data_dict.extend(data)
-        
-        random.shuffle(list_data_dict)
+        for path, proportion in zip(data_path, proportions):
+            if not 0. <= proportion <= 1.:
+                raise ValueError("Data fractions must be in [0, 1]")
+            if proportion == 0:
+                continue
+            with megfile.smart_open(path, "r", encoding="utf-8") as file:
+                records = json.load(file)
+            if isinstance(records, dict):
+                records = [records]
+            if not isinstance(records, list) or not records:
+                raise ValueError(f"No records in {path}")
+            count = math.ceil(len(records) * proportion)
+            rank0_print(f"Sampling {count}/{len(records)} examples from {path}")
+            list_data_dict.extend(records if count == len(records) else rng.sample(records, count))
+        if not list_data_dict:
+            raise ValueError("No pretraining samples selected")
+        rng.shuffle(list_data_dict)
 
         rank0_print(f"Loaded a total of {len(list_data_dict)} examples.")
 
@@ -1180,7 +1056,11 @@ class LazySupervisedDataset(Dataset):
         if isinstance(i, int):
             sources = [sources]
         assert len(sources) == 1, "Don't know why it is wrapped to a list"  # FIXME
-        if sources[0].get('id') is not None and 'libero' not in sources[0]['id'] and 'bridge' not in sources[0]['id']:
+        sample = sources[0]
+        has_state = sample.get("embody", not str(sample.get("id", "")).startswith(("bridge_", "libero_")))
+        if not sample.get("image") or not sample.get("image_target"):
+            raise ValueError(f"Missing image or gaze target for sample {i}")
+        if has_state:
             image_file = self.list_data_dict[i]['image']
             image_folder = self.data_args.image_folder
             processor = self.data_args.image_processor
@@ -1219,7 +1099,7 @@ class LazySupervisedDataset(Dataset):
             else:
                 # center crop
                 target_image = processor.preprocess(target_image, return_tensors='pt')['pixel_values'][0]
-        elif sources[0].get('id') is not None and ('libero' in sources[0]['id'] or 'bridge' in sources[0]['id']):
+        else:
             processor = self.data_args.image_processor
             def expand2square(pil_img, background_color):
                 width, height = pil_img.size
@@ -1248,33 +1128,22 @@ class LazySupervisedDataset(Dataset):
                 # center crop
                 image = processor.preprocess(image, return_tensors='pt')['pixel_values'][0]
 
-            target_image_b64 = self.list_data_dict[i].get('image_target')
-            if target_image_b64:
-                try:
-                    target_image = Image.open(io.BytesIO(robust_b64decode(target_image_b64)), 'r').convert('RGB')
-                    if self.data_args.image_aspect_ratio == 'pad':
-                        target_image = expand2square(target_image, tuple(int(x*255) for x in processor.image_mean))
-                        target_image = processor.preprocess(target_image, return_tensors='pt')['pixel_values'][0]
-                    else:
-                        target_image = processor.preprocess(target_image, return_tensors='pt')['pixel_values'][0]
-                except Exception as e:
-                    logging.warning(f"Failed to decode target image for idx {i}: {e}. Using blank image instead.")
-                    target_image = None
-            else:
-                target_image = None
+            try:
+                raw = robust_b64decode(sample["image_target"])
+                target_image = Image.open(io.BytesIO(raw)).convert("RGB")
+            except (ValueError, OSError, TypeError) as error:
+                raise ValueError(f"Invalid gaze target for sample {i}") from error
+            if self.data_args.image_aspect_ratio == 'pad':
+                target_image = expand2square(target_image, tuple(int(x*255) for x in processor.image_mean))
+            target_image = processor.preprocess(target_image, return_tensors='pt')['pixel_values'][0]
 
-            if target_image is None:
-                h, w = _get_crop_size(self.data_args.image_processor)
-                target_image = torch.zeros(3, h, w)
-            
-        else:
-            sources = copy.deepcopy([e["conversations"] for e in sources])
         data_dict = preprocess_action(
             sources,
             self.tokenizer,
             self.action_tokenizer,
             has_image=('image' in self.list_data_dict[i]),
-            has_embody=('embody' in self.list_data_dict[i])
+            has_embody=has_state,
+            statistics=self.data_args.action_stat,
             )
         if isinstance(i, int):
             data_dict = dict(input_ids=data_dict["input_ids"][0],
@@ -1308,12 +1177,13 @@ class DataCollatorForSupervisedDataset(object):
         labels = torch.nn.utils.rnn.pad_sequence(labels,
                                                  batch_first=True,
                                                  padding_value=IGNORE_INDEX)
-        input_ids = input_ids[:, :self.tokenizer.model_max_length]
-        labels = labels[:, :self.tokenizer.model_max_length]
+        if input_ids.size(1) > self.tokenizer.model_max_length:
+            raise ValueError("Sequence too long: truncation would discard action labels")
+        lengths = torch.tensor([len(instance["input_ids"]) for instance in instances])
         batch = dict(
             input_ids=input_ids,
             labels=labels,
-            attention_mask=input_ids.ne(self.tokenizer.pad_token_id),
+            attention_mask=torch.arange(input_ids.size(1))[None, :] < lengths[:, None],
         )
         if 'image' in instances[0]:
             images = [instance['image'] for instance in instances]
@@ -1344,14 +1214,12 @@ def make_supervised_data_module(tokenizer: transformers.PreTrainedTokenizer,
                 data_collator=data_collator)
 
 def train(attn_implementation="sdpa"):
-    global local_rank, action_to_lang, robot_obs_lang
+    global local_rank
     parser = transformers.HfArgumentParser(
         (ModelArguments, DataArguments, TrainingArguments))
     model_args, data_args, training_args = parser.parse_args_into_dataclasses()
     local_rank = training_args.local_rank
     compute_dtype = (torch.float16 if training_args.fp16 else (torch.bfloat16 if training_args.bf16 else torch.float32))
-    action_to_lang = partial(encode_actions, statistics=None)
-    robot_obs_lang = partial(encode_robot_obs, statistics=data_args.action_stat)
     bnb_model_from_pretrained_args = {}
     if training_args.bits in [4, 8]:
         from transformers import BitsAndBytesConfig
@@ -1382,12 +1250,6 @@ def train(attn_implementation="sdpa"):
     
 
     model.config.use_cache = False
-
-    import json
-
-    params_info = {k: v.shape for k, v in model.state_dict().items()}
-    with open("./model_parameters.json", "w") as f:
-        json.dump(params_info, f, indent=4)
 
     if model_args.freeze_backbone:
         model.model.requires_grad_(False)
@@ -1454,7 +1316,7 @@ def train(attn_implementation="sdpa"):
         )
 
         vision_tower = model.get_vision_tower()
-        vision_tower.to(dtype=torch.bfloat16 if training_args.bf16 else torch.float16, device=training_args.device)
+        vision_tower.to(dtype=compute_dtype, device=training_args.device)
 
         data_args.image_processor = vision_tower.image_processor
         data_args.is_multimodal = True
@@ -1513,7 +1375,7 @@ def train(attn_implementation="sdpa"):
                         module = module.to(torch.bfloat16)
 
     total_params = sum(p.ds_numel if hasattr(p, "ds_numel") else p.numel() for p in model.parameters())
-    train_params = sum(p.ds_numel if hasattr(p, "ds_numel") else p.numel() if p.requires_grad else 0 for p in model.parameters())
+    train_params = sum(getattr(p, "ds_numel", p.numel()) for p in model.parameters() if p.requires_grad)
     print(f">> Total params: {total_params / 1.e6}M")
     print(f">> Train params: {train_params / 1.e6}M, Ratio {train_params / total_params * 100.:.2f}%")
     print(f">> Save every {training_args.save_steps} steps.")

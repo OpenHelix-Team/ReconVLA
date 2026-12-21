@@ -1,35 +1,20 @@
-#!/bin/bash
-
-set -e
-trap "kill 0" EXIT
-
-timestamp=$(date +%m%d_%H%M)
-
-### ====== public port list (server & client consistent)======
-PORTSLIST=(9097 9098)  # you can add multiple ports, like (9077 9078 9079)
-
-### ====== Step 1: start multi-port Server ======
-echo "[INFO] launching flask_server.py..."
-# set project path
-export PYTHONPATH=/reconvla/reconvla:$PYTHONPATH
-# set gpu list
-export CUDA_VISIBLE_DEVICES=0,1
-gpu_list="${CUDA_VISIBLE_DEVICES:-0}"
-IFS=',' read -ra GPULIST <<< "$gpu_list"
-
-CHUNKS=${#PORTSLIST[@]}
-
-for IDX in $(seq 0 $((CHUNKS-1))); do
-    port=${PORTSLIST[$IDX]}
-    echo "[INFO] [SERVER] Running port $port on GPU ${GPULIST[$IDX]}"
-    CUDA_VISIBLE_DEVICES=${GPULIST[$IDX]} python ./serve/flask_server.py \
-        --model-path /project/reconvla/checkpoints/checkpoint \
-        --action_stat ./statistics.yaml \
-        --port $port \
-        --double_instruction True \
-        &
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+export PYTHONPATH="$PWD:${PYTHONPATH:-}"
+read -ra ports <<< "${RECON_PORTS:-9097}"
+IFS=',' read -ra gpus <<< "${CUDA_VISIBLE_DEVICES:-0,1}"
+if (( ${#ports[@]} > ${#gpus[@]} )); then
+    echo "Assign one visible GPU per server port" >&2
+    exit 1
+fi
+pids=()
+trap 'for pid in "${pids[@]}"; do kill "$pid" 2>/dev/null || true; done' EXIT
+trap 'exit 130' INT TERM
+for idx in "${!ports[@]}"; do
+    CUDA_VISIBLE_DEVICES="${gpus[$idx]}" python ./serve/flask_server.py \
+        --model-path "${MODEL_PATH:-${CHECKPOINT_ROOT:-./checkpoints}/${CALVIN_SPLIT:-ABC_D}/finetune}" \
+        --action_stat ./statistics.yaml --port "${ports[$idx]}" --double_instruction True &
+    pids+=("$!")
 done
-
-
-
-wait
+for pid in "${pids[@]}"; do wait "$pid"; done

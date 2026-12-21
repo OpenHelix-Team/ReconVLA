@@ -1,8 +1,9 @@
+from __future__ import annotations
+
 import tensorflow as tf
 import json
 import os
 import glob
-import random
 from typing import Dict, Any, Generator
 from decimal import Decimal
 import numpy as np
@@ -42,7 +43,7 @@ class Bridge_PretrainDataLoader:
         self.json_path = json_path
 
 
-        self.tfrecord_files = glob.glob(os.path.join(self.tfrecord_dir, "*.tfrecord*"))
+        self.tfrecord_files = sorted(glob.glob(os.path.join(self.tfrecord_dir, "*.tfrecord*")))
         if not self.tfrecord_files:
             raise FileNotFoundError(f"在目录中未找到.tfrecord文件: {self.tfrecord_dir}")
         print(f"找到 {len(self.tfrecord_files)} 个TFRecord文件。")
@@ -54,10 +55,6 @@ class Bridge_PretrainDataLoader:
             print("JSON文件加载完毕。")
         except Exception as e:
             raise e
-
-    def _choose_random_action(self) -> str:
-        common_actions = ["pick up", "place", "push", "pull", "open", "close", "grasp", "reach for", "move", "lift", "put"]
-        return random.choice(common_actions)
 
     def _find_target_box(self, bboxes: list, subtask: str, gripper_point: list | None) -> list:
         if not bboxes: return None
@@ -101,8 +98,7 @@ class Bridge_PretrainDataLoader:
                         continue
 
                 return [1.0, nearest_label, [y_min, x_min, y_max, x_max]]
-            # 否则随机返回任一框
-            return random.choice(bboxes)
+            return None
         return best_match
 
     def get_pretrain_data(self, debug_mode: bool = False) -> Generator[Dict[str, Any], None, None]:
@@ -143,7 +139,7 @@ class Bridge_PretrainDataLoader:
                             subtasks_list.append(step_reasoning.get('subtask', ''))
                     
                     # 7 elements per action
-                    if not (num_steps == len(bboxes_list) and num_steps == len(subtasks_list) ):
+                    if not (num_steps == len(bboxes_list) == len(subtasks_list) and len(action_bytes_list) == 7*num_steps):
                         if debug_mode: 
                             print(f"DEBUG: 跳过 episode {episode_id_key}，因为数据长度不匹配。")
                             print(f"  - 图像步骤: {num_steps}")
@@ -173,12 +169,9 @@ class Bridge_PretrainDataLoader:
 
                         target_box = self._find_target_box(current_bboxes, current_subtask, gripper_point)
                         
-                        if not current_subtask and target_box:
-                            act_str = self._choose_random_action()
-                            label = target_box[1]
-                            if isinstance(label, str) and label:
-                                current_subtask = f"{act_str} {label}"
-                        
+                        if not current_subtask or not target_box:
+                            continue
+
                         target_image_bytes = None
                         if target_box:
                             try:
@@ -215,11 +208,9 @@ class Bridge_PretrainDataLoader:
                         combined_bytes = tf.io.encode_jpeg(combined_tensor).numpy()
 
                         # target image prep (top crop + duplicate on bottom)
-                        target_top_tensor = None
-                        if target_image_bytes:
-                            target_top_tensor = prep_img(target_image_bytes, default_black=False)
-                        else:
-                            target_top_tensor = tf.zeros((TARGET_IMG_SIZE//2, TARGET_IMG_SIZE, 3), dtype=tf.uint8)
+                        if not target_image_bytes:
+                            continue
+                        target_top_tensor = prep_img(target_image_bytes, default_black=False)
 
                         target_combined_tensor = tf.concat([target_top_tensor, wrist_tensor], axis=0)  # 上: target, 下: wrist
                         target_combined_bytes = tf.io.encode_jpeg(target_combined_tensor).numpy()
@@ -248,8 +239,8 @@ class Bridge_PretrainDataLoader:
                             ],
                             'embody': False
                         }
-                except Exception:
-                    continue
+                except Exception as exc:
+                    raise ValueError(f"Failed to convert TFRecord in {tf_file}") from exc
                 
                 if debug_mode:
                     print("--- 调试模式: 已处理完一个episode，停止加载。 ---")
@@ -264,7 +255,7 @@ class Libero_PretrainDataLoader:
         self.json_path = json_path
 
 
-        self.tfrecord_files = glob.glob(os.path.join(self.tfrecord_dir, "*.tfrecord*"))
+        self.tfrecord_files = sorted(glob.glob(os.path.join(self.tfrecord_dir, "*.tfrecord*")))
         if not self.tfrecord_files:
             raise FileNotFoundError(f"在目录中未找到.tfrecord文件: {self.tfrecord_dir}")
         print(f"找到 {len(self.tfrecord_files)} 个TFRecord文件。")
@@ -289,7 +280,7 @@ class Libero_PretrainDataLoader:
         first_bboxes = first_step.get('bboxes', {}); last_bboxes = last_step.get('bboxes', {})
         if not first_bboxes or not last_bboxes: return None
 
-        common_labels = set(first_bboxes.keys()) & set(last_bboxes.keys())
+        common_labels = sorted(set(first_bboxes) & set(last_bboxes))
         max_displacement, target_label = -1, None
         for label in common_labels:
             if 'gripper' in label.lower(): continue
@@ -335,7 +326,7 @@ class Libero_PretrainDataLoader:
 
                     for i in range(num_steps):
                         step_json_data = json_episode_data.get(str(i))
-                        if not step_json_data:
+                        if not step_json_data or not step_json_data.get('subtask'):
                             if debug_mode: print(f"DEBUG: 跳过 step {i} of demo {demo_id_key}，因为没有step json数据。")
                             continue
                         
@@ -351,6 +342,10 @@ class Libero_PretrainDataLoader:
                                 original_image = Image.open(io.BytesIO(image_bytes))
                                 y0, x0 = target_box_coords[0]
                                 y1, x1 = target_box_coords[1]
+                                x0, y0 = max(0, int(x0)), max(0, int(y0))
+                                x1, y1 = min(original_image.width, int(x1)), min(original_image.height, int(y1))
+                                if x1 <= x0 or y1 <= y0:
+                                    continue
                                 cropped_image = original_image.crop((x0, y0, x1, y1))
                                 
                                 buf = io.BytesIO()
@@ -379,10 +374,9 @@ class Libero_PretrainDataLoader:
                         combined_bytes = tf.io.encode_jpeg(combined_tensor).numpy()
 
                         # target 上+腕下
-                        if target_image_bytes:
-                            target_top_tensor = prep_img(target_image_bytes, default_black=False)
-                        else:
-                            target_top_tensor = tf.zeros((TARGET_IMG_SIZE//2, TARGET_IMG_SIZE, 3), dtype=tf.uint8)
+                        if not target_image_bytes:
+                            continue
+                        target_top_tensor = prep_img(target_image_bytes, default_black=False)
 
                         target_combined_tensor = tf.concat([target_top_tensor, wrist_tensor], axis=0)
                         target_combined_bytes = tf.io.encode_jpeg(target_combined_tensor).numpy()
@@ -403,8 +397,8 @@ class Libero_PretrainDataLoader:
                             ],
                             'embody': False
                         }
-                except Exception:
-                    continue
+                except Exception as exc:
+                    raise ValueError(f"Failed to convert TFRecord in {tf_file}") from exc
 
                 if debug_mode:
                     print("--- 调试模式: 已处理完一个episode，停止加载。 ---")
@@ -416,6 +410,8 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description="Run a specified dataset loader for testing.")
     parser.add_argument('--dataset', type=str, required=True, choices=['bridge', 'libero'])
     parser.add_argument('--debug', action='store_true')
+    parser.add_argument('--tfrecord_dir')
+    parser.add_argument('--annotations')
     parser.add_argument('--output_json', type=str, default='./json/ecot/pretrain/pretrain_vla.json')
     parser.add_argument('--num_samples', type=int, default=None)
     args = parser.parse_args()
@@ -429,15 +425,15 @@ if __name__ == '__main__':
     if args.dataset == 'bridge':
         print("--- Testing Bridge Dataloader ---")
         loader = Bridge_PretrainDataLoader(
-            tfrecord_dir="/data/embodied-CoT/data/bridge_orig/1.0.0",
-            json_path="/data/embodied-CoT/data/bridge_orig/embodied_features_bridge.json",
+            tfrecord_dir=args.tfrecord_dir or "/data/embodied-CoT/data/bridge_orig/1.0.0",
+            json_path=args.annotations or "/data/embodied-CoT/data/bridge_orig/embodied_features_bridge.json",
             image_save_dir="./debug/bridge_pretrain_vla"
         )
     else:
         print("--- Testing Libero Dataloader ---")
         loader = Libero_PretrainDataLoader(
-            tfrecord_dir="/data/embodied-CoT/data/embodied_features_and_demos_libero/libero_lm_90/1.0.0",
-            json_path="/data/embodied-CoT/data/embodied_features_and_demos_libero/libero_reasonings.json",
+            tfrecord_dir=args.tfrecord_dir or "/data/embodied-CoT/data/embodied_features_and_demos_libero/libero_lm_90/1.0.0",
+            json_path=args.annotations or "/data/embodied-CoT/data/embodied_features_and_demos_libero/libero_reasonings.json",
             image_save_dir="./debug/libero_pretrain_vla"
         )
 
@@ -457,6 +453,9 @@ if __name__ == '__main__':
                 break
         
         print(f"\n正在将 {len(all_samples)} 个样本写入JSON文件，这可能需要一些时间...")
+        if not all_samples:
+            raise ValueError("No aligned image, instruction, crop and action samples")
+        os.makedirs(os.path.dirname(os.path.abspath(args.output_json)), exist_ok=True)
         with open(args.output_json, 'w', encoding='utf-8') as f:
             json.dump(all_samples, f, indent=2, ensure_ascii=False)
         

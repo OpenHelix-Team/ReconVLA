@@ -11,13 +11,15 @@ import json
 import random
 from datetime import datetime
 import cv2 
-# This is for using the locally installed repo clone when using slurm
+import calvin_agent
 from calvin_agent.models.calvin_base_model import CalvinBaseModel
 
-sys.path.insert(0, Path(__file__).absolute().parents[2].as_posix())
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    __package__ = "evaluation"
 
-from calvin_agent.evaluation.multistep_sequences import get_sequences
-from calvin_agent.evaluation.utils import (
+from .calvin_metrics import load_questions, question_ids
+from .utils import (
     collect_plan,
     count_success,
     create_tsne,
@@ -44,47 +46,38 @@ SPEAKER_LIST_EVAL =[1089, 1221, 1580, 237, 2961, 3729, 4507, 5105, 5683, 6829, 7
                     6930, 7176, 8230, 8555, 121, 1320, 2300, 2830, 3575, 4446, 4992,
                     5639, 672, 7021, 7729, 8455, 908]
 
-def split_list(lst, n):
-    """Split a list into n (roughly) equal-sized chunks"""
-    chunk_size = math.ceil(len(lst) / n)  # integer division
-    return [lst[i:i+chunk_size] for i in range(0, len(lst), chunk_size)]
-
-
 def get_chunk(lst, n, k):
-    chunks = split_list(lst, n)
-    return chunks[k]
+    if not 0 <= k < n <= len(lst):
+        raise ValueError("Expected 0 <= chunk_idx < num_chunks <= number of questions")
+    size = math.ceil(len(lst) / n)
+    if size * (n - 1) >= len(lst):
+        return lst[k * len(lst) // n:(k + 1) * len(lst) // n]
+    return lst[k * size:(k + 1) * size]
+
 
 logger = logging.getLogger(__name__)
 
-EP_LEN = 72
-NUM_SEQUENCES = 500
+MAX_ENV_STEPS = 360
+EP_LEN = None
 
 
 def get_epoch(checkpoint):
     if "=" not in checkpoint.stem:
         return "0"
-    checkpoint.stem.split("=")[1]
+    return checkpoint.stem.split("=")[1]
 
 
 def make_env(dataset_path):
     val_folder = Path(dataset_path) / "validation"
-    env = get_env(val_folder, show_gui=False)
-
-    # insert your own env wrapper
-    # env = Wrapper(env)
-    return env
+    return get_env(val_folder, show_gui=False)
 
 
 class CustomModel(CalvinBaseModel):
     def __init__(self, url=None,not_action_chunk=False):
-        logger.warning("Please implement these methods as an interface to your custom model architecture.")
         self.predict_url = url + '/predict'
         self.not_action_chunk=not_action_chunk
 
     def reset(self):
-        """
-        This is called
-        """
         pass
 
     def step(self, obs, goal):
@@ -101,11 +94,6 @@ class CustomModel(CalvinBaseModel):
         img_static_data = img_static.tobytes()
         img_gripper_data = img_gripper.tobytes()
 
-        img_static = Image.fromarray(img_static)
-        img_gripper = Image.fromarray(img_gripper)
-        img_static.save("./img_static.png",  "PNG")
-        img_gripper.save("./img_gripper.png", "PNG")
-
         payload = {"instruction": goal, "robot_obs": robot_obs_data}
 
         files = {
@@ -117,22 +105,16 @@ class CustomModel(CalvinBaseModel):
         cnt = 0
         while True:
             try:
-                action = requests.post(self.predict_url, files=files)
-                # if action.headers._store["server"][1] != "nginx" and action.status_code == 200:
+                action = requests.post(self.predict_url, files=files, timeout=(5, 120))
+                if 400 <= action.status_code < 500:
+                    raise ValueError(f"Prediction rejected ({action.status_code}): {action.text[:300]}")
                 if action.status_code == 200:
-                    # action = action.json()
-                    # if len(action) >= 7:
-                    #     action = action[:7]
-                    # else:
-                    #     action = action + [0.] * (7 - len(action))
-                    # print("sucessfully get action from server:",action)
-                    # break
                     action = action.json()
-                    if len(action) >= 35:
-                        action = action[:35]
-                    else:
-                        action = action + [0.] * (35 - len(action))
-                    # print(" get action from server:",action)
+                    needed = 7 if self.not_action_chunk else 35
+                    if (not isinstance(action, list) or len(action) < needed or
+                            not all(type(x) in (int, float) and math.isfinite(x) for x in action[:needed])):
+                        raise ValueError(f"Expected at least {needed} finite action values")
+                    action = action[:needed]
                     break
                 else:
                     print("Retry 1")
@@ -143,17 +125,7 @@ class CustomModel(CalvinBaseModel):
             if cnt >= 20:
                 raise ValueError("Connection Error.")
 
-        # If the position is abs
-        # target_pos, target_orn, gripper = np.split(action, [3, 6])
-        # gripper = np.array([1.0]) if gripper[0] > 0 else np.array([-1.0])
-        # return target_pos, target_orn, gripper
-        if self.not_action_chunk:
-            print("not_action_chunk",self.not_action_chunk)
-            resp_action = np.array(action[:7])
-            action_set = np.array_split(resp_action, 1)
-        else:
-            resp_action = np.array(action)
-            action_set = np.array_split(resp_action, 5)
+        action_set = np.array_split(np.array(action), 1 if self.not_action_chunk else 5)
         for elem in action_set:
             elem[-1] = 1.0 if elem[-1] > 0 else -1.0
         return action_set
@@ -174,16 +146,13 @@ def evaluate_policy(model, env, epoch, questions, num_chunks, chunk_idx, save_na
     Returns:
         Dictionary with results
     """
-    conf_dir = Path(__file__).absolute().parents[2] / "conf"
+    conf_dir = Path(calvin_agent.__path__[0]).resolve().parent / "conf"
     task_cfg = OmegaConf.load(conf_dir / "callbacks/rollout/tasks/new_playtable_tasks.yaml")
     task_oracle = hydra.utils.instantiate(task_cfg)
     val_annotations = OmegaConf.load(conf_dir / "annotations/new_playtable_validation.yaml")
 
     eval_log_dir = get_log_dir(eval_log_dir)
-    # eval_sequences = get_sequences(NUM_SEQUENCES)
-    # print(eval_sequences)
     eval_sequences = questions
-    # questions=eval_sequences
     results = []
     plans = defaultdict(list)
 
@@ -205,16 +174,17 @@ def evaluate_policy(model, env, epoch, questions, num_chunks, chunk_idx, save_na
     results_path = eval_log_dir / "results"
     results_path.mkdir(exist_ok=True)
     results_avg = sum(results) / len(results)
-    results.append(results_avg)
     print("results_avg:",results_avg)
     current_time = datetime.now()
 
-    current_time_minute = current_time.strftime('%Y%m%d%H%M')
-    results_name=f"{save_name}_{num_chunks}_{chunk_idx}_{current_time_minute}.jsonl"
+    timestamp = current_time.strftime("%Y%m%d%H%M%S%f")
+    results_name=f"{save_name}_{num_chunks}_{chunk_idx}_{timestamp}.json"
     results_complete_path=results_path / results_name
 
-    print_and_save(results, eval_sequences, results_complete_path, epoch=None)
-    return 0
+    metadata = dict(num_chunks=num_chunks, chunk_idx=chunk_idx, question_ids=question_ids(questions),
+                    protocol=dict(max_env_steps=MAX_ENV_STEPS, max_model_calls=EP_LEN,
+                                  single_action=getattr(model, "not_action_chunk", False)))
+    return print_and_save(results, questions, results_complete_path, epoch=epoch, metadata=metadata)
 
 
 def evaluate_sequence(env, model, task_checker, initial_state, eval_sequence, val_annotations, plans, debug, audio_mode=False,count=0,save_dir=None):
@@ -252,29 +222,18 @@ def rollout(env, model, task_oracle, subtask, val_annotations, plans, debug, spk
     start_info = env.get_info()
     frames_static = []
     frames_gripper = []
-    for step in range(EP_LEN):
-        action = model.step(obs, lang_annotation)
-        if isinstance(action, list):
-            for i,reduce_action in enumerate(action):
-                obs, _, _, current_info = env.step(reduce_action)
-                if debug:
-                    img_static = obs["rgb_obs"]["rgb_static"]
-                    img_gripper = obs["rgb_obs"]["rgb_gripper"]
-                    img_static = Image.fromarray(img_static)
-                    img_gripper = Image.fromarray(img_gripper)
-                    frames_static.append(img_static)
-                    frames_gripper.append(img_gripper)
-                if step == 0 and i==0:
-                    collect_plan(model, plans, subtask)
-
-                # check if current step solves a task
-                current_task_info = task_oracle.get_task_info_for_set(start_info, current_info, {subtask})
-                if len(current_task_info) > 0:
-                    if debug:
-                        print(colored("success", "green"), end=" ")
-                        save_video(frames_static, frames_gripper, subtask, success=True,success_counter=success_counter,count=count,save_dir=save_dir)
-                    return True
-        else:
+    env_steps = 0
+    calls = 0
+    while env_steps < MAX_ENV_STEPS and (EP_LEN is None or calls < EP_LEN):
+        prediction = model.step(obs, lang_annotation)
+        calls += 1
+        actions = prediction if isinstance(prediction, list) else [prediction]
+        if not actions:
+            raise ValueError("Empty action chunk")
+        for action in actions:
+            if env_steps >= MAX_ENV_STEPS:
+                break
+            env_steps += 1
             obs, _, _, current_info = env.step(action)
             if debug:
                 img_static = obs["rgb_obs"]["rgb_static"]
@@ -283,7 +242,7 @@ def rollout(env, model, task_oracle, subtask, val_annotations, plans, debug, spk
                 img_gripper = Image.fromarray(img_gripper)
                 frames_static.append(img_static)
                 frames_gripper.append(img_gripper)
-            if step == 0:
+            if env_steps == 1:
                 collect_plan(model, plans, subtask)
 
             current_task_info = task_oracle.get_task_info_for_set(start_info, current_info, {subtask})
@@ -325,7 +284,7 @@ def save_video(frames_static, frames_gripper, subtask_name, success, fps=10, sav
     print(f"\n[INFO] Saved video: {filename_static} and {filename_gripper}")
 
 def main():
-    global EP_LEN,NUM_SEQUENCES
+    global EP_LEN, MAX_ENV_STEPS
     seed_everything(0, workers=True)  # type:ignore
     parser = argparse.ArgumentParser(description="Evaluate a trained model on multistep sequences with language goals.")
     parser.add_argument("--dataset_path", type=str, default="/data/task_ABC_D")
@@ -351,9 +310,9 @@ def main():
         help="Specify the number of checkpoints you want to evaluate (starting from last). Only used for calvin_agent.",
     )
 
-    parser.add_argument("--eval_log_dir", default="/project/calvin/calvin_models/calvin_agent/evaluation/log", type=str, help="Where to log the evaluation results.")
+    parser.add_argument("--eval_log_dir", default="./log", type=str, help="Where to log the evaluation results.")
     parser.add_argument("--device", default=0, type=int, help="CUDA device")
-    parser.add_argument("--question_file", type=str, default="/project/calvin/calvin_models/calvin_agent/evaluation/evaluation_sequence/questions/question.json")
+    parser.add_argument("--question_file", type=str, default=str(Path(__file__).with_name("question.json")))
     parser.add_argument("--num_chunks", type=int, default=1)
     parser.add_argument("--chunk_idx", type=int, default=0)
     parser.add_argument("--port", type=int, default=None)
@@ -368,29 +327,22 @@ def main():
     )
 
     parser.add_argument("--debug", action="store_true", help="Print debug info and visualize environment.")
-    parser.add_argument("--save_dir", type=str, default="/project/calvin/debug/", help="Save the video to the specified directory.")
+    parser.add_argument("--save_dir", type=str, default="./video", help="Save the video to the specified directory.")
     parser.add_argument("--save_name", type=str, default="abc_d")
-    parser.add_argument("--ep_len", type=int, default=100)
+    parser.add_argument("--ep_len", type=int, default=None, help="Optional additional limit on model calls per subtask")
+    parser.add_argument("--max_env_steps", type=int, default=360, help="Max env.step calls per subtask")
+    parser.add_argument("--sequence_start", type=int, default=0)
     parser.add_argument("--num_sequences", type=int, default=500)
     args = parser.parse_args()
-    EP_LEN=args.ep_len
-    NUM_SEQUENCES=args.num_sequences
-    not_action_chunk=args.not_action_chunk
-    data = []
-    if os.path.splitext(args.question_file)[1] == ".jsonl":
-        with open(args.question_file, "r", encoding="utf-8") as f:
-            for line in f:
-                data.append(json.loads(line.strip()))
-    else:
-        with open(args.question_file, "r", encoding="utf-8") as f:
-            data = json.load(f)
-    data=data[:NUM_SEQUENCES]
+    EP_LEN = args.ep_len
+    MAX_ENV_STEPS = args.max_env_steps
+    if MAX_ENV_STEPS < 1 or (EP_LEN is not None and EP_LEN < 1):
+        parser.error("step limits must be positive")
+    not_action_chunk = args.not_action_chunk
+    data = load_questions(args.question_file, args.sequence_start, args.num_sequences)
     questions = get_chunk(data, args.num_chunks, args.chunk_idx)
-    # questions=None
-    # evaluate a custom model
     if args.custom_model:
         model = CustomModel(f"http://127.0.0.1:{args.port}",not_action_chunk)
-        # model = CustomModel(f"http://10.120.47.101:{args.port}")
         env = make_env(args.dataset_path)
         evaluate_policy(model, env, 0, questions, args.num_chunks, args.chunk_idx, args.save_name, args.eval_log_dir, debug=args.debug,create_plan_tsne=False,save_dir=args.save_dir)
     else:
@@ -419,7 +371,9 @@ def main():
                 env=env,
                 device_id=args.device,
             )
-            evaluate_policy(model, env, epoch, eval_log_dir=args.eval_log_dir, debug=args.debug, create_plan_tsne=True,save_dir=args.save_dir)
+            evaluate_policy(model, env, epoch, questions, args.num_chunks, args.chunk_idx,
+                            args.save_name, eval_log_dir=args.eval_log_dir, debug=args.debug,
+                            create_plan_tsne=True, save_dir=args.save_dir)
             
 
 if __name__ == "__main__":

@@ -51,7 +51,7 @@ class TimestepEmbedder(nn.Module):
 
     def forward(self, t):
         t_freq = self.timestep_embedding(t, self.frequency_embedding_size)
-        t_emb = self.mlp(t_freq)
+        t_emb = self.mlp(t_freq.to(self.mlp[0].weight.dtype))
         return t_emb
 
 class DiTBlock(nn.Module):
@@ -194,11 +194,11 @@ class DiT(nn.Module):
         t: (N,) tensor of diffusion timesteps
         y: (N, C, H, W) tensor of conditions
         """
-        x = self.x_embedder(x) + self.pos_embed     # (N, T, D), where T = H * W / patch_size ** 2
+        x = self.x_embedder(x.to(self.x_embedder.proj.weight.dtype)) + self.pos_embed
         t = self.t_embedder(t)                      # (N, D)
 
         z = rearrange(context, 'b c h w -> b (h w) c').contiguous()
-        z = self.z_embedder(z)      # (N, T, D)
+        z = self.z_embedder(z.to(self.z_embedder[1].weight.dtype))
         c = t.unsqueeze(1) + z      # (N, T, D)
         for block in self.blocks:
             x = block(x, c)         # (N, T, D)

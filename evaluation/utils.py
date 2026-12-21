@@ -6,6 +6,8 @@ import os
 from pathlib import Path
 from pydoc import locate
 
+from .calvin_metrics import summarize
+import calvin_agent
 from calvin_agent.models.mcil import MCIL
 from calvin_agent.utils.utils import add_text, format_sftp_path
 import cv2
@@ -40,7 +42,7 @@ def get_default_model_and_env(train_folder, dataset_path, checkpoint, env=None, 
     device = torch.device(f"cuda:{device_id}")
 
     if env is None:
-        rollout_cfg = OmegaConf.load(Path(__file__).parents[2] / "conf/callbacks/rollout/default.yaml")
+        rollout_cfg = OmegaConf.load(Path(calvin_agent.__path__[0]).resolve().parent / "conf/callbacks/rollout/default.yaml")
         env = hydra.utils.instantiate(rollout_cfg.env_cfg, dataset, device, show_gui=False)
 
     checkpoint = format_sftp_path(checkpoint)
@@ -74,26 +76,20 @@ def join_vis_lang(img, lang_text):
 
 
 def count_success(results):
-    count = Counter(results)
-    step_success = []
-    for i in range(1, 6):
-        n_success = sum(count[j] for j in reversed(range(i, 6)))
-        sr = n_success / len(results)
-        step_success.append(sr)
-    return step_success
+    return summarize(results)["chain_sr"]
 
 
-
-import json
-import numpy as np
-from collections import Counter
-
-def print_and_save(results, sequences, log_dir, epoch=None):
-
+def print_and_save(results, sequences, log_dir, epoch=None, metadata=None):
+    if len(results) != len(sequences):
+        raise ValueError("Expected one result per question")
+    metrics = summarize(results)
     print_content = {
         "log_dir": str(log_dir),
         "epoch": epoch,
-        "messages": [] 
+        **(metadata or {}),
+        **metrics,
+        "sequence_lengths": [int(length) for length in results],
+        "messages": []
     }
 
 
@@ -102,8 +98,8 @@ def print_and_save(results, sequences, log_dir, epoch=None):
         print_content["messages"].append(message)
         print(*args, **kwargs)  
 
-    avg_seq_len = np.mean(results)
-    chain_sr = {i + 1: sr for i, sr in enumerate(count_success(results))}
+    avg_seq_len = metrics["avg_seq_len"]
+    chain_sr = {i + 1: sr for i, sr in enumerate(metrics["chain_sr"])}
     
     capture_print(f"Average successful sequence length: {avg_seq_len}")
     capture_print("Success rates for i instructions in a row:")
